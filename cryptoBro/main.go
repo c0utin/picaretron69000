@@ -14,8 +14,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/PuerkitoBio/goquery"
 )
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -120,6 +118,24 @@ func validTitle(t string) bool {
 	return len([]rune(t)) >= 15
 }
 
+// cryptoKeywords is the shared keyword list for filtering crypto/macro relevant content.
+var cryptoKeywords = []string{
+	"bitcoin", "btc", "ethereum", "eth", "crypto", "fed",
+	"federal reserve", "rate cut", "rate hike", "inflation",
+	"recession", "gdp", "war", "sanctions",
+	"dollar", "gold", "oil", "trump", "tariff",
+	"coinbase", "binance", "sec", "regulation", "stablecoin",
+}
+
+// fetchJSON fetches a URL and unmarshals the JSON response into dst.
+func fetchJSON(url, ua string, dst any) error {
+	body, err := fetch(url, ua)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(body, dst)
+}
+
 // ─── Scrapers ─────────────────────────────────────────────────────────────────
 
 // scrapeRSS handles both RSS 2.0 and Atom 1.0 feeds.
@@ -184,17 +200,13 @@ func scrapeRSS(source, feedURL string) ([]NewsItem, error) {
 
 // scrapeFearGreed fetches the Crypto Fear & Greed Index.
 func scrapeFearGreed() (FearGreedData, error) {
-	body, err := fetch("https://api.alternative.me/fng/?limit=1", "CryptoBot/1.0")
-	if err != nil {
-		return FearGreedData{}, err
-	}
 	var resp struct {
 		Data []struct {
 			Value               string `json:"value"`
 			ValueClassification string `json:"value_classification"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(body, &resp); err != nil || len(resp.Data) == 0 {
+	if err := fetchJSON("https://api.alternative.me/fng/?limit=1", "CryptoBot/1.0", &resp); err != nil || len(resp.Data) == 0 {
 		return FearGreedData{}, fmt.Errorf("parse failed")
 	}
 	val, _ := strconv.Atoi(resp.Data[0].Value)
@@ -213,24 +225,7 @@ func wordMatch(text, keyword string) bool {
 
 // scrapePolymarket fetches active prediction markets from Polymarket Gamma API.
 func scrapePolymarket() ([]NewsItem, error) {
-	// Crypto + macro relevant keywords — whole-word matched to avoid false positives.
-	// "election" removed: too generic (matches Guinea-Bissau, Lyon mayoral, etc.)
-	keywords := []string{
-		"bitcoin", "btc", "ethereum", "eth", "crypto", "fed",
-		"federal reserve", "rate cut", "rate hike", "inflation",
-		"recession", "gdp", "war", "sanctions",
-		"dollar", "gold", "oil", "trump", "tariff",
-		"coinbase", "binance", "sec", "regulation", "stablecoin",
-	}
 	const minVolume = 10_000.0 // ignore micro-markets
-
-	body, err := fetch(
-		"https://gamma-api.polymarket.com/markets?limit=100&active=true&closed=false&order=volume&ascending=false",
-		"CryptoBot/1.0",
-	)
-	if err != nil {
-		return nil, err
-	}
 
 	var markets []struct {
 		ID            string `json:"id"`
@@ -241,7 +236,11 @@ func scrapePolymarket() ([]NewsItem, error) {
 		Volume        string `json:"volume"`
 		EndDate       string `json:"endDate"`
 	}
-	if err := json.Unmarshal(body, &markets); err != nil {
+	if err := fetchJSON(
+		"https://gamma-api.polymarket.com/markets?limit=100&active=true&closed=false&order=volume&ascending=false",
+		"CryptoBot/1.0",
+		&markets,
+	); err != nil {
 		return nil, err
 	}
 
@@ -249,7 +248,7 @@ func scrapePolymarket() ([]NewsItem, error) {
 	for _, m := range markets {
 		q := strings.ToLower(m.Question)
 		relevant := false
-		for _, kw := range keywords {
+		for _, kw := range cryptoKeywords {
 			if wordMatch(q, kw) {
 				relevant = true
 				break
@@ -301,6 +300,9 @@ func scrapePolymarket() ([]NewsItem, error) {
 	return items, nil
 }
 
+// tagContentRe matches text content inside common HTML tags.
+var tagContentRe = regexp.MustCompile(`<(?:h[1-5]|p|li|span|div|a)[^>]*>([^<]+)</`)
+
 // scrapeGlint attempts to scrape Glint Trade Terminal (JS-rendered).
 func scrapeGlint() ([]NewsItem, error) {
 	body, err := fetch("https://glint.trade/terminal", "")
@@ -308,21 +310,15 @@ func scrapeGlint() ([]NewsItem, error) {
 		return nil, err
 	}
 
-	doc, err := goquery.NewDocumentFromReader(strings.NewReader(string(body)))
-	if err != nil {
-		return nil, err
-	}
-
 	seen := map[string]bool{}
 	var texts []string
-	doc.Find("h1,h2,h3,h4,h5,p,li,[class*='title'],[class*='head'],[class*='news'],[class*='market'],[class*='event'],[class*='feed']").
-		Each(func(_ int, s *goquery.Selection) {
-			t := cleanText(s.Text())
-			if len(t) >= 20 && len(t) <= 300 && !seen[t] {
-				seen[t] = true
-				texts = append(texts, t)
-			}
-		})
+	for _, m := range tagContentRe.FindAllSubmatch(body, -1) {
+		t := cleanText(string(m[1]))
+		if len(t) >= 20 && len(t) <= 300 && !seen[t] {
+			seen[t] = true
+			texts = append(texts, t)
+		}
+	}
 
 	if len(texts) == 0 {
 		return []NewsItem{{
