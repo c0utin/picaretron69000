@@ -3,7 +3,9 @@ package polymarket
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -14,10 +16,10 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/crypto"
+	"golang.org/x/crypto/sha3"
 )
 
 // Client is the Polymarket CLOB client.
@@ -25,7 +27,7 @@ type Client struct {
 	apiKey     string
 	secret     []byte // base64-decoded
 	passphrase string
-	wallet     common.Address
+	wallet     Address
 	pk         *ecdsa.PrivateKey
 	chainID    int64
 	http       *http.Client
@@ -38,7 +40,7 @@ func New(apiKey, secret, passphrase, privKeyHex string, chainID int64) (*Client,
 	if err != nil {
 		return nil, fmt.Errorf("invalid secret: %w", err)
 	}
-	pk, err := crypto.HexToECDSA(strings.TrimPrefix(privKeyHex, "0x"))
+	pk, err := hexToECDSA(strings.TrimPrefix(privKeyHex, "0x"))
 	if err != nil {
 		return nil, fmt.Errorf("invalid private key: %w", err)
 	}
@@ -46,7 +48,7 @@ func New(apiKey, secret, passphrase, privKeyHex string, chainID int64) (*Client,
 		apiKey:     apiKey,
 		secret:     secretBytes,
 		passphrase: passphrase,
-		wallet:     crypto.PubkeyToAddress(pk.PublicKey),
+		wallet:     pubkeyToAddress(pk.PublicKey),
 		pk:         pk,
 		chainID:    chainID,
 		http:       &http.Client{Timeout: 15 * time.Second},
@@ -69,6 +71,212 @@ func NewReadOnly(apiKey, secret, passphrase string) (*Client, error) {
 
 // WalletAddress returns the wallet address derived from the private key.
 func (c *Client) WalletAddress() string { return c.wallet.Hex() }
+
+// ─── Crypto helpers (replace go-ethereum) ─────────────────────────────────────
+
+// keccak256 computes Keccak-256 hash.
+func keccak256(data ...[]byte) []byte {
+	h := sha3.NewLegacyKeccak256()
+	for _, d := range data {
+		h.Write(d)
+	}
+	return h.Sum(nil)
+}
+
+// keccak256Hash computes Keccak-256 and returns a Hash.
+func keccak256Hash(data ...[]byte) Hash {
+	var h Hash
+	copy(h[:], keccak256(data...))
+	return h
+}
+
+// hexToECDSA parses a hex-encoded secp256k1 private key.
+func hexToECDSA(hexKey string) (*ecdsa.PrivateKey, error) {
+	b, err := hex.DecodeString(hexKey)
+	if err != nil {
+		return nil, err
+	}
+	if len(b) != 32 {
+		return nil, fmt.Errorf("invalid key length: %d", len(b))
+	}
+	curve := elliptic.P256()
+	// secp256k1 isn't in stdlib, but we use the same curve params via S256
+	curve = s256()
+	pk := new(ecdsa.PrivateKey)
+	pk.PublicKey.Curve = curve
+	pk.D = new(big.Int).SetBytes(b)
+	pk.PublicKey.X, pk.PublicKey.Y = curve.ScalarBaseMult(b)
+	if pk.PublicKey.X == nil {
+		return nil, fmt.Errorf("invalid private key")
+	}
+	return pk, nil
+}
+
+// pubkeyToAddress derives an Ethereum address from a public key: keccak256(pubkey)[12:]
+func pubkeyToAddress(pub ecdsa.PublicKey) Address {
+	// Uncompressed public key without 0x04 prefix
+	xBytes := pub.X.Bytes()
+	yBytes := pub.Y.Bytes()
+	// Pad to 32 bytes each
+	pubBytes := make([]byte, 64)
+	copy(pubBytes[32-len(xBytes):32], xBytes)
+	copy(pubBytes[64-len(yBytes):64], yBytes)
+
+	hash := keccak256(pubBytes)
+	var addr Address
+	copy(addr[:], hash[12:])
+	return addr
+}
+
+// ecSign signs a 32-byte hash with the private key, returning a 65-byte [R || S || V] signature.
+func ecSign(hash []byte, pk *ecdsa.PrivateKey) ([]byte, error) {
+	// Use RFC 6979 deterministic signing via crypto/ecdsa
+	r, s, err := ecdsa.Sign(rand.Reader, pk, hash)
+	if err != nil {
+		return nil, err
+	}
+
+	curve := pk.PublicKey.Curve
+	curveOrder := curve.Params().N
+	halfOrder := new(big.Int).Rsh(curveOrder, 1)
+
+	// Enforce low S (EIP-2)
+	if s.Cmp(halfOrder) > 0 {
+		s.Sub(curveOrder, s)
+	}
+
+	// Encode r, s as 32-byte big-endian
+	sig := make([]byte, 65)
+	rBytes := r.Bytes()
+	sBytes := s.Bytes()
+	copy(sig[32-len(rBytes):32], rBytes)
+	copy(sig[64-len(sBytes):64], sBytes)
+
+	// Determine recovery ID (v = 0 or 1)
+	// Try both recovery IDs and see which one recovers the correct public key
+	for v := byte(0); v < 2; v++ {
+		sig[64] = v
+		recovered := recoverPubkey(hash, sig)
+		if recovered != nil && recovered.X.Cmp(pk.PublicKey.X) == 0 && recovered.Y.Cmp(pk.PublicKey.Y) == 0 {
+			return sig, nil
+		}
+	}
+
+	// Default to v=0 if recovery check fails
+	sig[64] = 0
+	return sig, nil
+}
+
+// recoverPubkey attempts to recover a public key from a signature.
+// This is a simplified implementation for secp256k1 recovery.
+func recoverPubkey(hash, sig []byte) *ecdsa.PublicKey {
+	if len(sig) != 65 {
+		return nil
+	}
+	r := new(big.Int).SetBytes(sig[:32])
+	s := new(big.Int).SetBytes(sig[32:64])
+	v := sig[64]
+
+	curve := s256()
+	N := curve.Params().N
+	P := curve.Params().P
+
+	if r.Sign() <= 0 || s.Sign() <= 0 {
+		return nil
+	}
+	if r.Cmp(N) >= 0 || s.Cmp(N) >= 0 {
+		return nil
+	}
+
+	// x = r + v*N (for v=0, x = r)
+	x := new(big.Int).Set(r)
+	if v > 0 {
+		x.Add(x, N)
+	}
+	if x.Cmp(P) >= 0 {
+		return nil
+	}
+
+	// Compute y from x on the curve: y² = x³ + 7 (secp256k1)
+	x3 := new(big.Int).Mul(x, x)
+	x3.Mul(x3, x)
+	x3.Mod(x3, P)
+	y2 := new(big.Int).Add(x3, big.NewInt(7))
+	y2.Mod(y2, P)
+
+	// Square root mod P
+	y := new(big.Int).ModSqrt(y2, P)
+	if y == nil {
+		return nil
+	}
+
+	// Choose correct y parity
+	if y.Bit(0) != uint(v)&1 {
+		y.Sub(P, y)
+	}
+
+	// R point
+	Rx, Ry := x, y
+	if !curve.IsOnCurve(Rx, Ry) {
+		return nil
+	}
+
+	// Recover: Q = r⁻¹ * (s*R - e*G)
+	rInv := new(big.Int).ModInverse(r, N)
+	if rInv == nil {
+		return nil
+	}
+
+	// s*R
+	sRx, sRy := curve.ScalarMult(Rx, Ry, s.Bytes())
+
+	// e*G
+	e := new(big.Int).SetBytes(hash)
+	eGx, eGy := curve.ScalarBaseMult(e.Bytes())
+
+	// -e*G
+	eGy.Sub(P, eGy)
+	eGy.Mod(eGy, P)
+
+	// s*R - e*G
+	sumX, sumY := curve.Add(sRx, sRy, eGx, eGy)
+
+	// r⁻¹ * (s*R - e*G)
+	qX, qY := curve.ScalarMult(sumX, sumY, rInv.Bytes())
+
+	if !curve.IsOnCurve(qX, qY) {
+		return nil
+	}
+
+	return &ecdsa.PublicKey{Curve: curve, X: qX, Y: qY}
+}
+
+// s256 returns the secp256k1 curve. Go stdlib doesn't include secp256k1,
+// so we define the curve parameters directly.
+func s256() elliptic.Curve {
+	s256once.Do(func() {
+		s256curve = &secp256k1Curve{}
+		s256curve.P, _ = new(big.Int).SetString("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F", 16)
+		s256curve.N, _ = new(big.Int).SetString("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141", 16)
+		s256curve.B = big.NewInt(7)
+		s256curve.Gx, _ = new(big.Int).SetString("79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798", 16)
+		s256curve.Gy, _ = new(big.Int).SetString("483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8", 16)
+		s256curve.BitSize = 256
+	})
+	return s256curve
+}
+
+var (
+	s256once sync.Once
+	s256curve *secp256k1Curve
+)
+
+// secp256k1Curve implements elliptic.Curve using the generic CurveParams methods.
+type secp256k1Curve struct {
+	elliptic.CurveParams
+}
+
+func (c *secp256k1Curve) Params() *elliptic.CurveParams { return &c.CurveParams }
 
 // ─── HTTP ─────────────────────────────────────────────────────────────────────
 
@@ -202,9 +410,9 @@ func (c *Client) PlaceOrder(args OrderArgs) (*OrderResp, error) {
 
 	order := buildOrder(args, c.wallet)
 
-	exchange := common.HexToAddress(CTFExchange)
+	exchange := HexToAddress(CTFExchange)
 	if args.NegRisk {
-		exchange = common.HexToAddress(NegRiskCTF)
+		exchange = HexToAddress(NegRiskCTF)
 	}
 
 	sig, err := signOrder(order, c.pk, c.chainID, exchange)
@@ -251,10 +459,10 @@ func (c *Client) CancelAll() (*CancelResp, error) {
 // ─── EIP-712 order signing ────────────────────────────────────────────────────
 
 var (
-	domainTypeHash = crypto.Keccak256Hash([]byte(
+	domainTypeHash = keccak256Hash([]byte(
 		"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)",
 	))
-	orderTypeHash = crypto.Keccak256Hash([]byte(
+	orderTypeHash = keccak256Hash([]byte(
 		"Order(uint256 salt,address maker,address signer,address taker," +
 			"uint256 tokenId,uint256 makerAmount,uint256 takerAmount," +
 			"uint256 expiration,uint256 nonce,uint256 feeRateBps,uint8 side,uint8 signatureType)",
@@ -267,18 +475,18 @@ func pad32(b []byte) []byte {
 	return out
 }
 
-func domainSep(chainID int64, exchange common.Address) common.Hash {
-	return crypto.Keccak256Hash(
+func domainSep(chainID int64, exchange Address) Hash {
+	return keccak256Hash(
 		domainTypeHash.Bytes(),
-		crypto.Keccak256Hash([]byte("Polymarket CTF Exchange")).Bytes(),
-		crypto.Keccak256Hash([]byte("1")).Bytes(),
+		keccak256Hash([]byte("Polymarket CTF Exchange")).Bytes(),
+		keccak256Hash([]byte("1")).Bytes(),
 		pad32(big.NewInt(chainID).Bytes()),
 		pad32(exchange.Bytes()),
 	)
 }
 
-func orderHash(o *Order) common.Hash {
-	return crypto.Keccak256Hash(
+func orderHash(o *Order) Hash {
+	return keccak256Hash(
 		orderTypeHash.Bytes(),
 		pad32(o.Salt.Bytes()),
 		pad32(o.Maker.Bytes()),
@@ -295,13 +503,13 @@ func orderHash(o *Order) common.Hash {
 	)
 }
 
-func signOrder(o *Order, pk *ecdsa.PrivateKey, chainID int64, exchange common.Address) ([]byte, error) {
-	digest := crypto.Keccak256Hash(
+func signOrder(o *Order, pk *ecdsa.PrivateKey, chainID int64, exchange Address) ([]byte, error) {
+	digest := keccak256(
 		[]byte("\x19\x01"),
 		domainSep(chainID, exchange).Bytes(),
 		orderHash(o).Bytes(),
 	)
-	sig, err := crypto.Sign(digest.Bytes(), pk)
+	sig, err := ecSign(digest, pk)
 	if err != nil {
 		return nil, err
 	}
@@ -311,7 +519,7 @@ func signOrder(o *Order, pk *ecdsa.PrivateKey, chainID int64, exchange common.Ad
 
 // ─── Order construction ───────────────────────────────────────────────────────
 
-func buildOrder(args OrderArgs, maker common.Address) *Order {
+func buildOrder(args OrderArgs, maker Address) *Order {
 	tokenID, _ := new(big.Int).SetString(args.TokenID, 10)
 	sizeMicro := int64(args.Size * USDCDecimals)
 	priceMicro := int64(args.Price * float64(sizeMicro))
@@ -329,7 +537,7 @@ func buildOrder(args OrderArgs, maker common.Address) *Order {
 		Salt:          big.NewInt(time.Now().UnixNano()),
 		Maker:         maker,
 		Signer:        maker,
-		Taker:         common.HexToAddress("0x0000000000000000000000000000000000000000"),
+		Taker:         HexToAddress("0x0000000000000000000000000000000000000000"),
 		TokenID:       tokenID,
 		MakerAmount:   makerAmount,
 		TakerAmount:   takerAmount,

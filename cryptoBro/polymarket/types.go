@@ -2,8 +2,6 @@ package polymarket
 
 import (
 	"math/big"
-
-	"github.com/ethereum/go-ethereum/common"
 )
 
 const (
@@ -18,12 +16,82 @@ const (
 	USDCDecimals = 1_000_000
 )
 
+// Address is a 20-byte Ethereum address (replaces common.Address).
+type Address [20]byte
+
+// Bytes returns the address as a byte slice.
+func (a Address) Bytes() []byte { return a[:] }
+
+// Hex returns the checksumless hex string with 0x prefix.
+func (a Address) Hex() string {
+	return "0x" + encHex(a[:])
+}
+
+// Hash is a 32-byte hash (replaces common.Hash).
+type Hash [32]byte
+
+// Bytes returns the hash as a byte slice.
+func (h Hash) Bytes() []byte { return h[:] }
+
+// encHex is a minimal hex encoder to avoid importing encoding/hex here.
+func encHex(b []byte) string {
+	const hextable = "0123456789abcdef"
+	dst := make([]byte, len(b)*2)
+	for i, v := range b {
+		dst[i*2] = hextable[v>>4]
+		dst[i*2+1] = hextable[v&0x0f]
+	}
+	return string(dst)
+}
+
+// HexToAddress decodes a hex string (with or without 0x prefix) into an Address.
+func HexToAddress(s string) Address {
+	s = trimHexPrefix(s)
+	var a Address
+	decHex(a[:], s)
+	return a
+}
+
+func trimHexPrefix(s string) string {
+	if len(s) >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+		return s[2:]
+	}
+	return s
+}
+
+func decHex(dst []byte, src string) {
+	// Pad short strings on the left
+	if len(src) < len(dst)*2 {
+		pad := make([]byte, len(dst)*2-len(src))
+		for i := range pad {
+			pad[i] = '0'
+		}
+		src = string(pad) + src
+	}
+	for i := 0; i < len(dst) && i*2+1 < len(src); i++ {
+		dst[i] = unhex(src[i*2])<<4 | unhex(src[i*2+1])
+	}
+}
+
+func unhex(c byte) byte {
+	switch {
+	case '0' <= c && c <= '9':
+		return c - '0'
+	case 'a' <= c && c <= 'f':
+		return c - 'a' + 10
+	case 'A' <= c && c <= 'F':
+		return c - 'A' + 10
+	default:
+		return 0
+	}
+}
+
 // Order is the EIP-712 struct sent to the CTF Exchange contract.
 type Order struct {
 	Salt          *big.Int
-	Maker         common.Address
-	Signer        common.Address
-	Taker         common.Address
+	Maker         Address
+	Signer        Address
+	Taker         Address
 	TokenID       *big.Int
 	MakerAmount   *big.Int
 	TakerAmount   *big.Int
