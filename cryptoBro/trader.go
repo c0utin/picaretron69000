@@ -11,8 +11,6 @@ import (
 	"time"
 
 	"cryptobro/polymarket"
-
-	"github.com/joho/godotenv"
 )
 
 // TradeDecision is the structured JSON Claude returns.
@@ -26,9 +24,28 @@ type TradeDecision struct {
 	Reasoning string  `json:"reasoning"`
 }
 
+// loadEnv reads a .env file and sets environment variables.
+func loadEnv() {
+	f, err := os.Open(".env")
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || line[0] == '#' {
+			continue
+		}
+		if k, v, ok := strings.Cut(line, "="); ok {
+			os.Setenv(strings.TrimSpace(k), strings.TrimSpace(v))
+		}
+	}
+}
+
 // loadPolyClient creates a Polymarket client from .env vars.
 func loadPolyClient() (*polymarket.Client, error) {
-	_ = godotenv.Load()
+	loadEnv()
 	apiKey     := os.Getenv("POLY_API_KEY")
 	secret     := os.Getenv("POLY_SECRET")
 	passphrase := os.Getenv("POLY_PASSPHRASE")
@@ -152,19 +169,13 @@ func runTradeFlow(fg FearGreedData, news []NewsItem) {
 	}
 
 	// Filter to crypto/macro relevant markets that have tradeable tokens.
-	keywords := []string{
-		"bitcoin", "btc", "ethereum", "eth", "crypto", "fed",
-		"federal reserve", "rate cut", "rate hike", "inflation",
-		"recession", "war", "sanctions", "dollar", "gold", "oil",
-		"trump", "tariff", "sec", "regulation", "stablecoin",
-	}
 	var relevant []polymarket.Market
 	for _, m := range markets {
 		if len(m.Tokens) == 0 {
 			continue
 		}
 		q := strings.ToLower(m.Question)
-		for _, kw := range keywords {
+		for _, kw := range cryptoKeywords {
 			if wordMatch(q, kw) {
 				relevant = append(relevant, m)
 				break
